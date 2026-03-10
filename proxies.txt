@@ -1,0 +1,10 @@
+# One proxy per line
+# Formats:
+#   http://host:port
+#   https://host:port
+#   socks5://host:port
+#   host:port  (uses PROXY_DEFAULT_TYPE from .env; default http)
+#
+# Auth proxies are NOT supported here (user:pass@host:port).
+# Example:
+# http://127.0.0.1:8080
