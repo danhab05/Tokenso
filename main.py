@@ -1,12 +1,17 @@
 import configparser
+import html
 import json
 import logging
 import os
 import random
+import secrets
 import shutil
+import socket
 import time
 import threading
 from datetime import datetime, timedelta
+from urllib.parse import urlencode, urlparse
+from urllib.request import Request as UrlRequest, urlopen
 from zoneinfo import ZoneInfo
 from typing import Optional
 
@@ -24,12 +29,18 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
 try:
-    from fastapi import FastAPI, HTTPException
+    from fastapi import FastAPI, HTTPException, Request as FastAPIRequest, Form
+    from fastapi.responses import HTMLResponse, RedirectResponse, PlainTextResponse
     from pydantic import BaseModel
     import uvicorn
 except Exception:
     FastAPI = None
     HTTPException = None
+    FastAPIRequest = None
+    Form = None
+    HTMLResponse = None
+    RedirectResponse = None
+    PlainTextResponse = None
     BaseModel = object
     uvicorn = None
 
@@ -97,7 +108,7 @@ LOGIN_SUBMIT_SELECTOR = env_or_default(
 LOGIN_WAIT_TIMEOUT = int(env_or_default("LOGIN_WAIT_TIMEOUT", "25"))
 
 # Heures planifiees d'execution (hour, minute)
-SCHEDULED_TIMES = [(22, 10), (5, 55), (11, 55), (18, 55)]
+SCHEDULED_TIMES = [(6, 0), (12, 0), (18, 0), (22, 0)]
 
 LOGOUT_URL = env_or_default("LOGOUT_URL", "")
 LOGOUT_SELECTOR = env_or_default(
@@ -114,6 +125,28 @@ ENABLE_API = env_or_default("ENABLE_API", "0").strip().lower() in ("1", "true", 
 API_HOST = env_or_default("API_HOST", "0.0.0.0")
 API_PORT = int(env_or_default("API_PORT", "8000"))
 API_ALLOWLIST_ONLY = env_or_default("API_ALLOWLIST_ONLY", "0").strip().lower() in ("1", "true", "yes")
+AUTO_RUN_ON_START = env_or_default("AUTO_RUN_ON_START", "0").strip().lower() in ("1", "true", "yes")
+ENABLE_LOG_WEB = env_or_default("ENABLE_LOG_WEB", "0").strip().lower() in ("1", "true", "yes")
+LOG_WEB_HOST = env_or_default("LOG_WEB_HOST", "0.0.0.0")
+LOG_WEB_PORT = int(env_or_default("LOG_WEB_PORT", "8765"))
+LOG_WEB_USER = env_or_default("LOG_WEB_USER", "admin")
+LOG_WEB_PASSWORD = env_or_default("LOG_WEB_PASSWORD", "change-me")
+LOG_WEB_SESSION_TTL = int(env_or_default("LOG_WEB_SESSION_TTL", "43200"))
+TELEGRAM_BOT_TOKEN = env_or_default("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = env_or_default("TELEGRAM_CHAT_ID", "").strip()
+TELEGRAM_FALLBACK_ENV_PATH = env_or_default("TELEGRAM_FALLBACK_ENV_PATH", "/opt/opencode-telegram-bot/.env")
+
+# Proxy config (optional)
+PROXY_LIST_PATH = env_or_default("PROXY_LIST_PATH", "proxies.txt")
+PROXY_DEFAULT_TYPE = env_or_default("PROXY_DEFAULT_TYPE", "http")
+PROXY_SOURCE = env_or_default("PROXY_SOURCE", "proxyscrape")
+PROXY_PROTOCOL = env_or_default("PROXY_PROTOCOL", "http")
+PROXY_COUNTRY = env_or_default("PROXY_COUNTRY", "FR,BE,CH,LU")
+PROXY_TIMEOUT_MS = int(env_or_default("PROXY_TIMEOUT_MS", "10000"))
+PROXY_REFRESH_MINUTES = int(env_or_default("PROXY_REFRESH_MINUTES", "60"))
+
+_LOG_WEB_SESSIONS = {}
+_TELEGRAM_CONFIG_CACHE = None
 
 
 GOOGLE_CREDENTIALS_LIST = [
@@ -171,7 +204,7 @@ def setup_logging():
         ]
     )
     
-    return logging.getLogger(__name__)
+    return logging.getLogger(__name__), log_filename
 
 
 def cleanup_old_logs():
@@ -189,6 +222,87 @@ def cleanup_old_logs():
             print(f"  🗑️  Log supprime: {log_file}")
         except Exception as e:
             print(f"  ⚠️  Impossible de supprimer {log_file}: {e}")
+
+
+def load_simple_env_file(file_path):
+    values = {}
+    if not os.path.exists(file_path):
+        return values
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip()
+    except Exception:
+        return {}
+    return values
+
+
+def resolve_telegram_config():
+    global _TELEGRAM_CONFIG_CACHE
+    if _TELEGRAM_CONFIG_CACHE is not None:
+        return _TELEGRAM_CONFIG_CACHE
+
+    token = TELEGRAM_BOT_TOKEN
+    chat_id = TELEGRAM_CHAT_ID
+
+    if not token or not chat_id:
+        env_values = load_simple_env_file(TELEGRAM_FALLBACK_ENV_PATH)
+        token = token or env_values.get("TELEGRAM_BOT_TOKEN", "").strip()
+        chat_id = chat_id or env_values.get("TELEGRAM_ALLOWED_USER_ID", "").strip()
+
+    _TELEGRAM_CONFIG_CACHE = (token, chat_id)
+    return _TELEGRAM_CONFIG_CACHE
+
+
+def has_telegram_config():
+    token, chat_id = resolve_telegram_config()
+    return bool(token and chat_id)
+
+
+def send_telegram_message(text):
+    """Envoie un message Telegram si la configuration est disponible."""
+    bot_token, chat_id = resolve_telegram_config()
+    if not bot_token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = urlencode({"chat_id": chat_id, "text": text}).encode("utf-8")
+    req = UrlRequest(url, data=payload, headers={"Content-Type": "application/x-www-form-urlencoded"})
+    try:
+        with urlopen(req, timeout=15) as resp:
+            return 200 <= getattr(resp, "status", 200) < 300
+    except Exception as exc:
+        print(f"⚠️  Telegram non envoye: {exc}")
+        return False
+
+
+def send_telegram_status_notification(started_at, finished_at, success, label, summary=None):
+    """Envoie la notification Telegram a la fin reelle de l'execution."""
+    if not has_telegram_config():
+        return
+
+    status = "✅ SUCCES" if success else "❌ ECHEC"
+    lines = [
+        f"{status} - {label}",
+        f"Debut: {started_at.strftime('%Y-%m-%d %H:%M:%S')} (Paris)",
+        f"Fin: {finished_at.strftime('%Y-%m-%d %H:%M:%S')} (Paris)",
+    ]
+
+    if isinstance(summary, dict):
+        total_users = summary.get("total_users")
+        success_count = summary.get("success_count")
+        fail_count = summary.get("fail_count")
+        if total_users is not None or success_count is not None or fail_count is not None:
+            lines.append(
+                f"Resultat: total={total_users if total_users is not None else '?'} "
+                f"succes={success_count if success_count is not None else '?'} "
+                f"echecs={fail_count if fail_count is not None else '?'}"
+            )
+
+    send_telegram_message("\n".join(lines))
 
 
 def is_scheduled_time(now, last_execution):
@@ -232,12 +346,14 @@ def get_next_scheduled_time(now):
     )
 
 
-def run_scheduled_task(driver, logger, max_retries=2):
+def run_scheduled_task(driver, logger, run_label, max_retries=2):
     """
     Execute process_all_users avec retry et logging complet.
     Retourne: (success: bool, driver: WebDriver)
     """
     attempt = 0
+    started_at = now_paris()
+    last_summary = None
     
     while attempt < max_retries:
         attempt += 1
@@ -246,12 +362,14 @@ def run_scheduled_task(driver, logger, max_retries=2):
         logger.info(f"{'='*60}")
         
         try:
-            driver = process_all_users(driver)
+            driver, last_summary = process_all_users(driver)
             
             logger.info(f"✅ Traitement termine avec succes (tentative {attempt})")
             
             cleanup_old_logs()
             
+            finished_at = now_paris()
+            send_telegram_status_notification(started_at, finished_at, True, run_label, summary=last_summary)
             return True, driver
             
         except Exception as e:
@@ -269,8 +387,12 @@ def run_scheduled_task(driver, logger, max_retries=2):
                 driver = start_driver()
             else:
                 logger.error(f"💔 Echec apres {max_retries} tentatives")
+                finished_at = now_paris()
+                send_telegram_status_notification(started_at, finished_at, False, run_label, summary=last_summary)
                 return False, driver
     
+    finished_at = now_paris()
+    send_telegram_status_notification(started_at, finished_at, False, run_label, summary=last_summary)
     return False, driver
 
 
@@ -329,9 +451,135 @@ def get_default_firefox_profile_path():
     return None
 
 
+def fetch_proxyscrape_list():
+    countries = [c.strip().upper() for c in PROXY_COUNTRY.split(",") if c.strip()]
+    country_param = ",".join(countries) if countries else "all"
+    protocol = PROXY_PROTOCOL.lower()
+    url = (
+        "https://api.proxyscrape.com/v2/?request=displayproxies"
+        f"&protocol={protocol}&timeout={PROXY_TIMEOUT_MS}"
+        f"&country={country_param}&ssl=all&anonymity=all"
+    )
+    req = UrlRequest(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urlopen(req, timeout=15) as resp:
+        data = resp.read().decode("utf-8", errors="ignore")
+    return [line.strip() for line in data.splitlines() if line.strip()]
+
+
+def maybe_refresh_proxies():
+    if PROXY_SOURCE.lower() != "proxyscrape":
+        return
+    if not PROXY_LIST_PATH:
+        return
+    try:
+        if os.path.exists(PROXY_LIST_PATH):
+            age_seconds = time.time() - os.path.getmtime(PROXY_LIST_PATH)
+            if age_seconds < PROXY_REFRESH_MINUTES * 60:
+                return
+        proxies = fetch_proxyscrape_list()
+        if not proxies:
+            print("⚠️  Aucune proxy recuperee depuis ProxyScrape.")
+            return
+        with open(PROXY_LIST_PATH, "w", encoding="utf-8") as f:
+            for item in proxies:
+                f.write(item + "\n")
+        print(f"📥 Proxies maj depuis ProxyScrape: {len(proxies)}")
+    except Exception as exc:
+        print(f"⚠️  Echec maj proxies ProxyScrape: {exc}")
+
+
+def load_proxies():
+    if not PROXY_LIST_PATH or not os.path.exists(PROXY_LIST_PATH):
+        return []
+    proxies = []
+    with open(PROXY_LIST_PATH, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            proxies.append(line)
+    return proxies
+
+
+def parse_proxy(value):
+    if "://" not in value:
+        value = f"{PROXY_DEFAULT_TYPE}://{value}"
+    parsed = urlparse(value)
+    if not parsed.hostname or not parsed.port:
+        return None
+    if parsed.username or parsed.password:
+        return None
+    return {
+        "scheme": (parsed.scheme or PROXY_DEFAULT_TYPE).lower(),
+        "host": parsed.hostname,
+        "port": parsed.port,
+    }
+
+
+def apply_proxy_to_options(firefox_options):
+    maybe_refresh_proxies()
+    proxies = load_proxies()
+    if not proxies:
+        return
+
+    def probe_proxy(proxy_info):
+        scheme = proxy_info["scheme"]
+        if scheme not in ("http", "https"):
+            return True
+        proxy_url = f"{scheme}://{proxy_info['host']}:{proxy_info['port']}"
+        handler = __import__("urllib.request", fromlist=["ProxyHandler"]).ProxyHandler(
+            {"http": proxy_url, "https": proxy_url}
+        )
+        opener = __import__("urllib.request", fromlist=["build_opener"]).build_opener(handler)
+        req = UrlRequest(LOGIN_URL, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            with opener.open(req, timeout=8) as resp:
+                return getattr(resp, "status", 200) < 500
+        except Exception:
+            return False
+
+    candidates = proxies[:]
+    random.shuffle(candidates)
+
+    selected_proxy = None
+    for selected in candidates[:8]:
+        proxy = parse_proxy(selected)
+        if not proxy:
+            continue
+        if probe_proxy(proxy):
+            selected_proxy = proxy
+            break
+
+    if not selected_proxy:
+        print("⚠️  Aucun proxy valide teste; demarrage sans proxy.")
+        return
+
+    scheme = selected_proxy["scheme"]
+    host = selected_proxy["host"]
+    port = selected_proxy["port"]
+
+    firefox_options.set_preference("network.proxy.type", 1)
+    if scheme in ("http", "https"):
+        firefox_options.set_preference("network.proxy.http", host)
+        firefox_options.set_preference("network.proxy.http_port", port)
+        firefox_options.set_preference("network.proxy.ssl", host)
+        firefox_options.set_preference("network.proxy.ssl_port", port)
+    elif scheme in ("socks", "socks5"):
+        firefox_options.set_preference("network.proxy.socks", host)
+        firefox_options.set_preference("network.proxy.socks_port", port)
+        firefox_options.set_preference("network.proxy.socks_version", 5)
+    else:
+        print(f"⚠️  Type de proxy non supporte: {scheme}")
+        return
+
+    firefox_options.set_preference("network.proxy.no_proxies_on", "")
+    print(f"🧩 Proxy actif: {scheme}://{host}:{port}")
+
+
 def start_driver():
     """Demarre Firefox avec le profil par defaut si possible."""
     options = Options()
+    apply_proxy_to_options(options)
 
     def is_elf_binary(path):
         try:
@@ -457,14 +705,15 @@ def login_auto(driver, username, password):
     WebDriverWait(driver, LOGIN_WAIT_TIMEOUT).until(
         EC.presence_of_element_located((By.CSS_SELECTOR, LOGIN_SUBMIT_SELECTOR))
     )
-    submit_el = find_visible_element(driver, LOGIN_SUBMIT_SELECTOR)
-    if submit_el is None:
-        raise RuntimeError(f"Bouton login introuvable ou non visible: {LOGIN_SUBMIT_SELECTOR}")
     focus_firefox_window()
     time.sleep(0.5)
-    
-    # Utiliser la nouvelle fonction avec retry intelligent
-    login_success = click_login_button_with_retry(driver, submit_el, max_attempts=7)
+
+    login_success = click_login_button_with_retry(
+        driver,
+        username,
+        password,
+        max_attempts=7,
+    )
     
     if not login_success:
         print("⚠ Attention: Le login peut avoir echoue (URL inchangee)")
@@ -509,14 +758,42 @@ def focus_firefox_window(title_substr="Firefox"):
         pass
 
 
-def click_login_button_with_retry(driver, submit_el, max_attempts=3):
+def detect_login_failure_reason(driver):
+    """Retourne la cause probable d'un echec de login quand l'URL ne change pas."""
+    try:
+        body_text = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+    except Exception:
+        body_text = ""
+
+    invalid_markers = [
+        "votre login ou votre mot de passe ne sont pas reconnus",
+        "mot de passe",
+        "not recognized",
+        "invalid",
+        "incorrect",
+    ]
+    if any(marker in body_text for marker in invalid_markers):
+        return "invalid_credentials"
+
+    try:
+        recaptcha_frames = driver.find_elements(By.CSS_SELECTOR, 'iframe[src*="recaptcha"]')
+    except Exception:
+        recaptcha_frames = []
+    if recaptcha_frames:
+        return "captcha"
+
+    return "unknown"
+
+
+def click_login_button_with_retry(driver, username, password, max_attempts=3):
     """
     Clique sur le bouton login avec verification du resultat.
     Combine Selenium + PyAutoGUI pour maximiser les chances de succes.
     
     Args:
         driver: Instance WebDriver
-        submit_el: Element du bouton login
+        username: Nom d'utilisateur
+        password: Mot de passe
         max_attempts: Nombre de tentatives maximum (defaut: 3)
     
     Returns:
@@ -527,28 +804,50 @@ def click_login_button_with_retry(driver, submit_el, max_attempts=3):
     for attempt in range(max_attempts):
         print(f"  Clic sur le bouton login (tentative {attempt + 1}/{max_attempts})...")
         
-        # Methode 1 : Clic Selenium (plus fiable)
+        submit_el = find_visible_element(driver, LOGIN_SUBMIT_SELECTOR)
+        if submit_el is None:
+            raise RuntimeError(f"Bouton login introuvable ou non visible: {LOGIN_SUBMIT_SELECTOR}")
+
+        # Methode 1 : Clic Selenium
         try:
             submit_el.click()
             time.sleep(0.3)
         except Exception as e:
             print(f"  Clic Selenium echoue: {e}")
         
-        # Methode 2 : Clic PyAutoGUI (contourne certaines protections)
+        # Methode 2 : Clic PyAutoGUI
         try:
             pyautogui_click_element(driver, submit_el, attempts=3)
         except Exception as exc:
             print(f"  Clic PyAutoGUI echoue: {exc}")
-        
-        # Attendre et verifier si l'URL a change (login reussi)
-        time.sleep(2)
-        
+
+        # Attendre un peu plus longtemps: certains logins mettent 2-6s
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            if driver.current_url != initial_url:
+                print(f"  ✓ Login reussi (URL changee)")
+                return True
+            time.sleep(0.25)
+
+        reason = detect_login_failure_reason(driver)
+        if reason == "invalid_credentials":
+            print("  ✗ Echec login: identifiants refuses par le site")
+        elif reason == "captcha":
+            print("  ✗ Echec login: challenge reCAPTCHA detecte")
+        else:
+            print("  ✗ Echec login: URL inchangee (cause inconnue)")
+
         if driver.current_url != initial_url:
             print(f"  ✓ Login reussi (URL changee)")
             return True
-        
+
         if attempt < max_attempts - 1:
-            print(f"  ✗ URL inchangee, nouvelle tentative...")
+            print(f"  ⟳ Rechargement de la page login puis nouvelle tentative...")
+            driver.get(LOGIN_URL)
+            wait_for_login_fields(driver)
+            fill_input(driver, LOGIN_USERNAME_SELECTOR, username)
+            time.sleep(random.uniform(0.2, 0.5))
+            fill_input(driver, LOGIN_PASSWORD_SELECTOR, password)
             time.sleep(1)
     
     print(f"  ⚠ Login peut-etre echoue apres {max_attempts} tentatives")
@@ -763,7 +1062,7 @@ def process_all_users(driver):
 
     if len(rows) < 2:
         print("Aucune donnee trouvee dans le sheet.")
-        return
+        return driver, {"total_users": 0, "success_count": 0, "fail_count": 0}
 
     header = rows[0]
     print(f"Colonnes trouvees: {header}")
@@ -774,7 +1073,7 @@ def process_all_users(driver):
         idx_datetoken = header.index("DateToken")
     except ValueError as e:
         print(f"Colonne manquante: {e}")
-        return
+        return driver, None
     idx_id = 0
 
     users_to_process = []
@@ -914,7 +1213,12 @@ def process_all_users(driver):
     
     print('='*70)
     print("\n=== Traitement termine! ===")
-    return driver
+    summary = {
+        "total_users": total_users,
+        "success_count": success_count,
+        "fail_count": fail_count,
+    }
+    return driver, summary
 
 
 def find_user_by_id(user_id):
@@ -979,6 +1283,141 @@ def run_for_user_id(user_id):
 if FastAPI:
     app = FastAPI()
 
+    def is_log_web_authenticated(request):
+        token = request.cookies.get("log_web_session", "")
+        if not token:
+            return False
+        expires_at = _LOG_WEB_SESSIONS.get(token)
+        if not expires_at:
+            return False
+        if expires_at < time.time():
+            _LOG_WEB_SESSIONS.pop(token, None)
+            return False
+        return True
+
+    def list_log_files():
+        logs_dir = "logs"
+        if not os.path.isdir(logs_dir):
+            return []
+        items = []
+        for name in os.listdir(logs_dir):
+            if not name.endswith(".log"):
+                continue
+            full_path = os.path.join(logs_dir, name)
+            try:
+                stat = os.stat(full_path)
+            except OSError:
+                continue
+            items.append((name, stat.st_mtime, stat.st_size))
+        items.sort(key=lambda x: x[1], reverse=True)
+        return items
+
+    def is_safe_log_filename(name):
+        if not name or name != os.path.basename(name):
+            return False
+        if not name.endswith(".log"):
+            return False
+        return name.startswith("execution_") or name.startswith("geckodriver_")
+
+    @app.get("/logs/login", response_class=HTMLResponse)
+    def log_web_login_page(request: FastAPIRequest):
+        if not ENABLE_LOG_WEB:
+            return HTMLResponse("<h3>Logs web desactive</h3>", status_code=404)
+        if is_log_web_authenticated(request):
+            return RedirectResponse(url="/logs", status_code=303)
+        return """
+<!doctype html>
+<html>
+  <head><meta charset=\"utf-8\"><title>Connexion logs</title></head>
+  <body style=\"font-family: sans-serif; max-width: 420px; margin: 40px auto;\">
+    <h2>Connexion logs</h2>
+    <form method=\"post\" action=\"/logs/login\">
+      <label>Utilisateur</label><br>
+      <input name=\"username\" style=\"width:100%; margin: 6px 0 12px;\"/><br>
+      <label>Mot de passe</label><br>
+      <input type=\"password\" name=\"password\" style=\"width:100%; margin: 6px 0 12px;\"/><br>
+      <button type=\"submit\">Se connecter</button>
+    </form>
+  </body>
+</html>
+"""
+
+    @app.post("/logs/login")
+    def log_web_login(username: str = Form(...), password: str = Form(...)):
+        if not ENABLE_LOG_WEB:
+            return PlainTextResponse("Logs web desactive", status_code=404)
+        if not (secrets.compare_digest(username, LOG_WEB_USER) and secrets.compare_digest(password, LOG_WEB_PASSWORD)):
+            return HTMLResponse("<h3>Identifiants invalides</h3><a href='/logs/login'>Reessayer</a>", status_code=401)
+        token = secrets.token_urlsafe(32)
+        _LOG_WEB_SESSIONS[token] = time.time() + LOG_WEB_SESSION_TTL
+        resp = RedirectResponse(url="/logs", status_code=303)
+        resp.set_cookie(
+            "log_web_session",
+            token,
+            max_age=LOG_WEB_SESSION_TTL,
+            httponly=True,
+            samesite="lax",
+        )
+        return resp
+
+    @app.get("/logs/logout")
+    def log_web_logout():
+        resp = RedirectResponse(url="/logs/login", status_code=303)
+        resp.delete_cookie("log_web_session")
+        return resp
+
+    @app.get("/logs", response_class=HTMLResponse)
+    def log_web_index(request: FastAPIRequest):
+        if not ENABLE_LOG_WEB:
+            return HTMLResponse("<h3>Logs web desactive</h3>", status_code=404)
+        if not is_log_web_authenticated(request):
+            return RedirectResponse(url="/logs/login", status_code=303)
+        rows = []
+        for name, _, size in list_log_files():
+            safe_name = html.escape(name)
+            rows.append(f"<li><a href='/logs/view?name={safe_name}'>{safe_name}</a> ({size} bytes)</li>")
+        items_html = "\n".join(rows) if rows else "<li>Aucun log trouve.</li>"
+        return f"""
+<!doctype html>
+<html>
+  <head><meta charset=\"utf-8\"><title>Logs</title></head>
+  <body style=\"font-family: sans-serif; margin: 24px;\">
+    <h2>Logs du bot</h2>
+    <p><a href=\"/logs/logout\">Se deconnecter</a></p>
+    <ul>{items_html}</ul>
+  </body>
+</html>
+"""
+
+    @app.get("/logs/view", response_class=HTMLResponse)
+    def log_web_view(request: FastAPIRequest, name: str):
+        if not ENABLE_LOG_WEB:
+            return HTMLResponse("<h3>Logs web desactive</h3>", status_code=404)
+        if not is_log_web_authenticated(request):
+            return RedirectResponse(url="/logs/login", status_code=303)
+        if not is_safe_log_filename(name):
+            return HTMLResponse("<h3>Nom de log invalide</h3>", status_code=400)
+        full_path = os.path.join("logs", name)
+        if not os.path.exists(full_path):
+            return HTMLResponse("<h3>Log introuvable</h3>", status_code=404)
+        try:
+            with open(full_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        except OSError as exc:
+            return HTMLResponse(f"<h3>Erreur lecture log: {html.escape(str(exc))}</h3>", status_code=500)
+        if len(content) > 500000:
+            content = content[-500000:]
+        return f"""
+<!doctype html>
+<html>
+  <head><meta charset=\"utf-8\"><title>{html.escape(name)}</title></head>
+  <body style=\"font-family: monospace; margin: 16px;\">
+    <p><a href=\"/logs\">&larr; Retour</a></p>
+    <pre style=\"white-space: pre-wrap;\">{html.escape(content)}</pre>
+  </body>
+</html>
+"""
+
     class RunRequest(BaseModel):
         user_id: str
 
@@ -988,6 +1427,8 @@ if FastAPI:
 
     @app.post("/run")
     def run_user(req: RunRequest):
+        if not ENABLE_API and HTTPException:
+            raise HTTPException(status_code=404, detail="API desactivee")
         ok, msg = run_for_user_id(req.user_id)
         if not ok and HTTPException:
             raise HTTPException(status_code=400, detail=msg)
@@ -995,21 +1436,42 @@ if FastAPI:
 
 
 def start_api_server():
-    if not ENABLE_API:
+    if not (ENABLE_API or ENABLE_LOG_WEB):
         return
     if not FastAPI or not uvicorn:
         print("⚠️  FastAPI/uvicorn non disponibles. API desactivee.")
         return
+
+    desired_host = LOG_WEB_HOST if ENABLE_LOG_WEB else API_HOST
+    desired_port = LOG_WEB_PORT if ENABLE_LOG_WEB else API_PORT
+
+    selected_port = desired_port
+    for _ in range(20):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind((desired_host, selected_port))
+            break
+        except OSError:
+            selected_port += 1
+        finally:
+            sock.close()
+
+    if selected_port != desired_port:
+        print(f"⚠️  Port {desired_port} occupe, utilisation du port {selected_port}.")
+
+    if ENABLE_LOG_WEB:
+        print(f"🌐 Logs web: http://{desired_host}:{selected_port}/logs/login")
+
     thread = threading.Thread(
         target=uvicorn.run,
-        kwargs={"app": app, "host": API_HOST, "port": API_PORT, "log_level": "info"},
+        kwargs={"app": app, "host": desired_host, "port": selected_port, "log_level": "info"},
         daemon=True,
     )
     thread.start()
 
 
 if __name__ == "__main__":
-    logger = setup_logging()
+    logger, log_filename = setup_logging()
     
     logger.info("="*60)
     logger.info("🔄 PLANIFICATEUR AUTOMATIQUE - Traitement utilisateurs")
@@ -1018,21 +1480,24 @@ if __name__ == "__main__":
     logger.info(f"📅 Heures planifiees: {hours_text} (tous les jours)")
     logger.info("🔁 Retry automatique: 2 tentatives max")
     logger.info("📝 Logs: Nettoyage tous les 3 executions")
+    if has_telegram_config():
+        logger.info("📲 Telegram: notifications actives (envoi a la fin du run)")
+    else:
+        logger.info("📲 Telegram: desactive (configurer TELEGRAM_BOT_TOKEN/CHAT_ID ou fallback env)")
+    logger.info(f"📄 Log courant: {log_filename}")
+    logger.info(f"👀 Suivi en direct: tail -f {log_filename}")
     logger.info("="*60)
 
     start_api_server()
-    
-    print("\n❓ Voulez-vous executer le traitement maintenant ? (o/n): ", end="")
-    manual = input().strip().lower()
-    
+
     driver = None
     last_execution = None
-    
-    if manual == 'o':
-        logger.info("▶️  Execution manuelle demandee")
+
+    if AUTO_RUN_ON_START:
+        logger.info("▶️  Execution immediate au demarrage (AUTO_RUN_ON_START=1)")
         logger.info("🌐 Demarrage du navigateur Firefox...")
         driver = start_driver()
-        success, driver = run_scheduled_task(driver, logger)
+        success, driver = run_scheduled_task(driver, logger, "Execution immediate")
         if success:
             last_execution = now_paris()
         try:
@@ -1055,7 +1520,11 @@ if __name__ == "__main__":
                     logger.info("🌐 Demarrage du navigateur Firefox...")
                     driver = start_driver()
                 
-                success, driver = run_scheduled_task(driver, logger)
+                success, driver = run_scheduled_task(
+                    driver,
+                    logger,
+                    f"Execution planifiee {now.strftime('%H:%M')}",
+                )
                 
                 if success:
                     last_execution = now
