@@ -16,8 +16,19 @@ fi
 if [[ -z "${DISPLAY:-}" ]]; then
   export DISPLAY=":0"
 fi
-if [[ -z "${XAUTHORITY:-}" && -f "$HOME/.Xauthority" ]]; then
+if [[ -z "${XAUTHORITY:-}" ]]; then
   export XAUTHORITY="$HOME/.Xauthority"
+fi
+
+# Ensure Xauthority file exists (pyautogui/Xlib expects it)
+if [[ ! -f "$XAUTHORITY" ]]; then
+  touch "$XAUTHORITY"
+fi
+
+# Start a local virtual display if DISPLAY is not available
+if [[ "$DISPLAY" == ":0" && ! -S /tmp/.X11-unix/X0 ]]; then
+  nohup Xvfb :0 -screen 0 1280x1024x24 -nolisten tcp -ac >/var/log/xvfb-tokenso.log 2>&1 &
+  sleep 1
 fi
 
 if [[ -z "${PYTHON_BIN:-}" ]]; then
